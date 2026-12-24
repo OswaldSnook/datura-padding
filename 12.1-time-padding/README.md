@@ -59,5 +59,6 @@ Measured on an Apple M1 over loopback. Not yet tested on Debian or a real networ
 - A receiver that restarts has a new key, so its senders must be restarted with the new descriptor.
 - If a node's key is stolen, recorded traffic to it can be decrypted. Node keys need regular rotation.
 - During a flood of junk, new sessions rarely get through, and strangers can fill all 1024 session slots. With 64 sessions they can also fill the 256 connections to the service, because each session is guaranteed 4. All of this needs the PoW limits of PoC 6. Above roughly 25,000-60,000 junk packets per second, open sessions fail too.
+- Nothing tells the sender to slow down. A service that reads more slowly than the link delivers is cut off once its buffers are full.
 - Under attack the receiver can use about 220 MB of memory.
 - Local connections are sent one at a time, so a large file delays the ones behind it. A connection that goes quiet for 10 seconds while another is ready is cut off.

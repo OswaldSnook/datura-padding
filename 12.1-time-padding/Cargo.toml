@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [dependencies]
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.10", default-features = false }
 rand = "0.9"
 socket2 = "0.6"
 x-wing = { version = "0.1.0", features = ["getrandom", "zeroize"] }
