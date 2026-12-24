@@ -257,3 +257,17 @@ Twelfth round, a review of every line, tests included. Node B now has its own fi
 - **The price:** a service that is still answering 1 minute after a stream ended has its connection closed, and may see an error.
 - **What the status line counts now:** "complete" means that everything was handed to the service's connection. "Dropped" means that there was no free place. Everything else is "cut off".
 - **One odd result:** a run of 48 guesses matched 29% of the visitors. Two repeats of 192 guesses gave 11.5% and 12.5%, and the old code 9.4%. All runs are part of the total above, except the one with the old code.
+
+Thirteenth round:
+
+| Problem | Before | After |
+|---|---|---|
+| 12.1: a service that echoes 5 MB while receiving it got stuck and was cut off | 560 KB arrived | all of it |
+| 12.1: the same with 20 times as much answer | 63 KB arrived | all of it |
+| PoC 12: a stranger connects to Node B and leaves | Node B crashes | prints an error and continues |
+| PoC 12: libraries with published advisories ([OSV](https://osv.dev), 24 December 2026) | 11 crates | 1, a build tool that is unmaintained |
+
+- **The cause in 12.1:** the node read the service's answer only after the stream ended. With both buffers full, each side waited for the other. It now discards what has been answered before every write.
+- **How serious the advisories are:** judging by their descriptions, most concern functions that PoC 12 does not call. The update needed no change to its code, and new and old nodes still understand each other.
+- **A stream can vanish without a trace:** if its first packet is lost, the rest is skipped, because it must not pass for a complete file. The service sees no connection, and the status line does not count it.
+- **Nothing found:** the way from the sending program to the service takes 3.2 ms (median) and 14 ms at worst at 3 Mbit/s, so nothing was changed there. 12.1 has no known vulnerable libraries.
