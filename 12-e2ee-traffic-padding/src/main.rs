@@ -1,7 +1,14 @@
+//! PoC 12: end-to-end encrypted traffic padding.
+//!
+//! Node A pads a message so that it fills whole packets of [`PACKET_SIZE`] bytes, encrypts it and
+//! sends it to Node B, which decrypts it and removes the padding. Everything is
+//! sent in pieces of that one size, including the key exchange.
+
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
+    time::Duration,
 };
 
 use hpke_rs::{hpke_types::*, *};
@@ -13,13 +20,17 @@ const PACKET_SIZE: usize = 1337;
 const AEAD_TAG_SIZE: usize = 16;
 // Indicates length of padding; uses 2 bytes
 const PADDING_INDICATOR_SIZE: usize = 2;
+// The padding is at most one byte longer than a packet, and has to fit into the indicator
+const _: () = assert!(PACKET_SIZE < u16::MAX as usize);
+// A message ends when the application closes the connection or is quiet for this long. Some
+// versions of netcat keep the connection open after the end of the file.
+const END_OF_MESSAGE: Duration = Duration::from_millis(500);
 
 const KEM_PUBKEY_LEN: usize = 1216;
 const CIPHERTEXT_LEN: usize = 1120;
 
-const NUM_PACKETS_KEM_PUBKEY: usize = (CIPHERTEXT_LEN as f32 / PACKET_SIZE as f32).ceil() as usize;
-const NUM_PACKETS_KEM_CIPHERTEXT: usize =
-    (CIPHERTEXT_LEN as f32 / PACKET_SIZE as f32).ceil() as usize;
+const NUM_PACKETS_KEM_PUBKEY: usize = KEM_PUBKEY_LEN.div_ceil(PACKET_SIZE);
+const NUM_PACKETS_KEM_CIPHERTEXT: usize = CIPHERTEXT_LEN.div_ceil(PACKET_SIZE);
 
 const KEM_PUBKEY_PADDING_AMOUNT: usize = NUM_PACKETS_KEM_PUBKEY * PACKET_SIZE - KEM_PUBKEY_LEN;
 const KEM_C_PADDING_AMOUNT: usize = NUM_PACKETS_KEM_CIPHERTEXT * PACKET_SIZE - CIPHERTEXT_LEN;
@@ -55,26 +66,50 @@ fn send_equal_data_per_packet(stream: &mut TcpStream, data: &[u8]) -> usize {
     start
 }
 
-fn receive_packets(stream: &mut TcpStream, out_buf: &mut Vec<u8>) -> usize {
+fn read_message(stream: &mut TcpStream) -> Vec<u8> {
     /*
-     * Returns size of last packet read.
+     * Reads everything the application sends. A single read may return any part of it, so a
+     * short read does not mean that the message is over.
      */
+    stream.set_read_timeout(Some(END_OF_MESSAGE)).unwrap();
+    let mut message = Vec::new();
+    let mut buffer = [0; PACKET_SIZE];
     loop {
-        let mut packet_buf: [u8; PACKET_SIZE] = [0; PACKET_SIZE];
-        let bytes_read = stream.read(&mut packet_buf).unwrap();
-
-        if bytes_read == 0 {
-            return 0;
-        }
-
-        // Extend after checking bytes_read == 0, so if 0 bytes are read, then that doesn't
-        // get added to vector
-        out_buf.extend(&packet_buf);
-
-        if bytes_read < PACKET_SIZE {
-            return bytes_read;
+        match stream.read(&mut buffer) {
+            Ok(0) => return message,
+            Ok(bytes_read) => message.extend(&buffer[..bytes_read]),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // The application may take its time before it starts.
+                if !message.is_empty() {
+                    return message;
+                }
+            }
+            Err(error) => panic!("cannot read the message: {error}"),
         }
     }
+}
+
+fn add_padding(message: &mut Vec<u8>) -> usize {
+    /*
+     * Appends zeros and the length of the padding, so that the message fills whole packets once
+     * the AEAD tag is added. Returns that length, which includes the indicator itself.
+     */
+    let smallest_size = message.len() + PADDING_INDICATOR_SIZE + AEAD_TAG_SIZE;
+    let padded_len = smallest_size.next_multiple_of(PACKET_SIZE) - AEAD_TAG_SIZE;
+    let padding_len = padded_len - message.len();
+    message.resize(padded_len - PADDING_INDICATOR_SIZE, 0);
+    message.extend((padding_len as u16).to_be_bytes());
+    padding_len
+}
+
+fn padding_len(padded: &[u8]) -> usize {
+    /*
+     * Reads the length of the padding from the end of a decrypted message.
+     */
+    let indicator = padded
+        .last_chunk()
+        .expect("a padded message holds an indicator");
+    u16::from_be_bytes(*indicator) as usize
 }
 
 fn main() {
@@ -146,7 +181,8 @@ fn main() {
 
             let mut encrypted: Vec<u8> = vec![];
 
-            receive_packets(&mut stream, &mut encrypted);
+            // Node A closes the connection after the last packet.
+            stream.read_to_end(&mut encrypted).unwrap();
 
             println!("[Node B] Encrypted size: {} bytes", encrypted.len());
             println!("[Node B] Encrypted hash: {}", calc_hash(&encrypted));
@@ -156,16 +192,15 @@ fn main() {
             println!("[Node B] Decrypted data in {:?}", now.elapsed());
             let decrypted_len = decrypted.len();
 
-            // top + bottom half of number that indicates padding amount
-            let top_half_len_padding = decrypted[decrypted_len - 2] as i32;
-            let bottom_half_len_padding = decrypted[decrypted_len - 1] as i32;
-
-            let len_padding: i32 =
-                (top_half_len_padding << 8 & 0xff00) | (bottom_half_len_padding & 0xff);
+            let len_padding = padding_len(&decrypted);
 
             println!("[Node B] Decrypted size: {} bytes", decrypted_len);
             println!("[Node B] Decrypted hash: {}", calc_hash(&decrypted));
             println!("[Node B] Len padding: {len_padding}");
+            println!(
+                "[Node B] Message size: {} bytes",
+                decrypted_len - len_padding
+            );
             println!("\n");
         }
     } else {
@@ -215,59 +250,20 @@ fn main() {
                 now.elapsed()
             );
 
-            let mut msg = Vec::new();
-
             let now = std::time::Instant::now();
 
-            // informs for length of padding. Essentially this is the same
-            // as len(total read data) % (PACKET_SIZE); len of the last chunk
-            let last_chunk_size = receive_packets(&mut recv_stream, &mut msg);
+            let mut msg = read_message(&mut recv_stream);
 
             println!("[Node A] Received data to send in {:?}", now.elapsed());
 
             // Encrypted packet format:
             // data
-            // padding (0- (PACKET_SIZE - 16 - 2) bytes)
+            // padding (0 to PACKET_SIZE - 1 bytes)
             // len_padding (2 bytes)
             // AEAD tag (16 bytes)
 
-            let padding_len: usize;
-            // Need 2 bytes for len of padding, 16 for chacha20poly1305 tag.
-            // If < 18 bytes left at end of last chunk, need a new chunk.
-            if (PACKET_SIZE - last_chunk_size) < (PADDING_INDICATOR_SIZE + AEAD_TAG_SIZE) {
-                // Add padding for original chunk (going to be < 18 bytes)
-                let len_padding_on_first_chunk = PACKET_SIZE - last_chunk_size;
-                // Need padding for another chunk that can fit both len_padding and aead tag
-                let len_padding_new_chunk = PACKET_SIZE - (PADDING_INDICATOR_SIZE + AEAD_TAG_SIZE);
-                padding_len = len_padding_on_first_chunk + len_padding_new_chunk;
-                // Fill the remaining <18 bytes with 0, then add 0s the size of another packet.
-                // The last 16 will be removed to make space for the aead tag.
-                msg.extend(vec![0; last_chunk_size]);
-                msg.extend([0_u8; PACKET_SIZE]);
-            } else {
-                // This case, there is room for 2 + 16 bytes at end. No need
-                // to do anything else here
-                padding_len = (PACKET_SIZE - AEAD_TAG_SIZE) - last_chunk_size;
-            }
-
+            let padding_len = add_padding(&mut msg);
             let msg_len = msg.len();
-
-            // Remove AEAD_TAG_SIZE bytes off the end (guaranteed last 18 bytes
-            // are 0 at this point, because msg vector was extended with [0; PACKET_SIZE]
-            // in loop and in check above; and we checked there was enough room)
-            for bytes_from_end in 1..=AEAD_TAG_SIZE {
-                msg.remove(msg_len - bytes_from_end);
-            }
-
-            // IMPORTANT: recalculate len so the length indicator bytes
-            // can be put at the end
-            let msg_len = msg.len();
-
-            let top_half_len_padding = (padding_len >> 8 & 0xff) as u8;
-            let bottom_half_len_padding = (padding_len & 0xff) as u8;
-
-            msg[msg_len - 2] = top_half_len_padding;
-            msg[msg_len - 1] = bottom_half_len_padding;
 
             let now = std::time::Instant::now();
             // No AAD
@@ -290,5 +286,60 @@ fn main() {
             println!("[Node A] Sent {} bytes in {:?}", bytes_sent, now.elapsed());
             println!("\n");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demonstrates_every_message_size_fills_whole_packets_and_arrives_whole() {
+        let mut hpke = Hpke::<HpkeLibcrux>::new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha256,
+            AeadAlgorithm::ChaCha20Poly1305,
+        );
+        let (private_key, public_key) = hpke.generate_key_pair().unwrap().into_keys();
+        let (ciphertext, mut sender) = hpke
+            .setup_sender(&public_key, b"", None, None, None)
+            .unwrap();
+        let mut receiver = hpke
+            .setup_receiver(&ciphertext, &private_key, b"", None, None, None)
+            .unwrap();
+
+        for size in 0..=3 * PACKET_SIZE {
+            // No zeros, so that lost data cannot pass for padding.
+            let message: Vec<u8> = (0..size).map(|i| (i % 255) as u8 + 1).collect();
+            let mut padded = message.clone();
+            add_padding(&mut padded);
+            let encrypted = sender.seal(b"", &padded).unwrap();
+            assert_eq!(encrypted.len() % PACKET_SIZE, 0, "size {size}");
+            // Never more packets than needed.
+            let needed = size + PADDING_INDICATOR_SIZE + AEAD_TAG_SIZE;
+            assert_eq!(encrypted.len() / PACKET_SIZE, needed.div_ceil(PACKET_SIZE));
+
+            let decrypted = receiver.open(b"", &encrypted).unwrap();
+            let received = &decrypted[..decrypted.len() - padding_len(&decrypted)];
+            assert_eq!(received, message, "size {size}");
+        }
+    }
+
+    #[test]
+    fn a_message_in_several_parts_is_read_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut application = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..3 {
+                std::thread::sleep(END_OF_MESSAGE / 5);
+                application.write_all(&[7; 1000]).unwrap();
+            }
+            // Returned instead of dropped: the message has to end even if nobody closes it.
+            application
+        });
+        assert_eq!(read_message(&mut stream), [7; 3000]);
+        drop(writer.join().unwrap());
     }
 }
