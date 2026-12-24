@@ -71,14 +71,13 @@ Excess packets are dropped, and nobody is banned by address. UDP source addresse
 - Search summary or abstract only: DeepCoFFEA, MixMatch, Mathewson and Dingledine, RFC 6479, Dropping on the Edge, NetShaper.
 - Not accessible: the "Anonymity Trilemma" paper cited in #41 (the server refused the download).
 
-## Side finding: PoC 12 corrupts some message sizes
+## Side finding: PoC 12 corrupts some messages
 
-Found by reading `Poc/12-e2ee-traffic-padding/src/main.rs` and recomputing its padding arithmetic, not by running it. With `PACKET_SIZE = 1337`, about 1.3% of message lengths fail:
+Found by reading the code, then confirmed by running it. [`12-e2ee-traffic-padding`](12-e2ee-traffic-padding/README.md) holds a fixed copy and a table of what changed. The causes:
 
-- **Exact multiples of 1337 bytes:** the code reserves no room for the tag and the length field, so the last 18 bytes of the message are lost.
-- **1 to 17 bytes short of a multiple:** the padded message is not a whole number of packets. The remainder is never sent, so decryption fails.
-
-`NUM_PACKETS_KEM_PUBKEY` is also computed from `CIPHERTEXT_LEN` instead of `KEM_PUBKEY_LEN`. That works at 1337 but not at every size: from 1120 to 1215, for example, the key does not fit in the one packet reserved for it.
+- **Padding:** the code did not reserve room for the tag and the length field when a message was an exact multiple of 1337 bytes, and miscounted the padding just below one. About 1.3% of message lengths were affected.
+- **Reading:** a read that returned less than a full packet was taken for the end of the message. TCP may split data anywhere, so large or slowly written messages were cut off without an error.
+- **Packet size:** the number of packets for the public key was computed from the length of the ciphertext, so some packet sizes did not compile.
 
 ## Notes for the real implementation
 
