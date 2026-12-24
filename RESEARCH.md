@@ -271,3 +271,17 @@ Thirteenth round:
 - **How serious the advisories are:** judging by their descriptions, most concern functions that PoC 12 does not call. The update needed no change to its code, and new and old nodes still understand each other.
 - **A stream can vanish without a trace:** if its first packet is lost, the rest is skipped, because it must not pass for a complete file. The service sees no connection, and the status line does not count it.
 - **Nothing found:** the way from the sending program to the service takes 3.2 ms (median) and 14 ms at worst at 3 Mbit/s, so nothing was changed there. 12.1 has no known vulnerable libraries.
+
+Fourteenth round, no new features:
+
+| Problem | Before | After |
+|---|---|---|
+| PoC 12: a stranger sends Node B endless data | kept in memory, 223 MB after 300 MB | refused above 64 MB, 67 MB at most |
+| 12.1: a random number generator that is never used was compiled in | 48 crates | 46 crates |
+
+- **PoC 12, exact limit:** a message of 67,108,864 bytes arrives whole. One byte more is refused by Node A, and the next message still arrives. The original has no limit, but it crashes on such data as soon as the stranger stops.
+- **12.1, slow services:** nothing tells the sender to slow down. At 3 Mbit/s, a service that read 1 Mbit/s got 1.4 of 3 MB before it was cut off. A 600 KB transfer fit into the buffers and arrived. Fixing this needs a message back to the sender, which is a new feature.
+- **Long run:** 1,253 streams over one session in about a minute, all intact. Memory, threads and open files did not pile up.
+- **Tests on a busy machine:** 20 runs, four at a time, all passed.
+- **Memory attack:** 1,000 sessions with full reorder buffers took 90 MB. 48 streams to a service that never reads took 19 MB.
+- **X-Wing:** still a draft. The library follows version 06, and the newest is version 11 (September 2026). The test vectors of version 11 match the ones the library is tested with, so nothing has to change.
