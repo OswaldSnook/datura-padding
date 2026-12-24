@@ -26,6 +26,8 @@ const _: () = assert!(PACKET_SIZE < u16::MAX as usize);
 // A message ends when the application closes the connection or is quiet for this long. Some
 // versions of netcat keep the connection open after the end of the file.
 const END_OF_MESSAGE: Duration = Duration::from_millis(500);
+// Node B has to keep a whole message to decrypt it. Without a limit, anyone could fill its memory
+const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 const KEM_PUBKEY_LEN: usize = 1216;
 const CIPHERTEXT_LEN: usize = 1120;
@@ -76,6 +78,9 @@ fn read_message(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     loop {
         match stream.read(&mut buffer) {
             Ok(0) => return Ok(message),
+            Ok(bytes_read) if message.len() + bytes_read > MAX_MESSAGE_SIZE => {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
             Ok(bytes_read) => message.extend(&buffer[..bytes_read]),
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 // The application may take its time before it starts.
@@ -160,8 +165,13 @@ fn receive_from_node_a(
 
     let mut encrypted: Vec<u8> = vec![];
 
-    // Node A closes the connection after the last packet.
-    stream.read_to_end(&mut encrypted)?;
+    // Node A closes the connection after the last packet. The padding and the tag add less than
+    // two packets to the message.
+    let max_size = MAX_MESSAGE_SIZE + 2 * PACKET_SIZE;
+    stream.take(max_size as u64).read_to_end(&mut encrypted)?;
+    if encrypted.len() == max_size {
+        return Err(io::Error::from(ErrorKind::FileTooLarge).into());
+    }
 
     println!("[Node B] Encrypted size: {} bytes", encrypted.len());
     println!("[Node B] Encrypted hash: {}", calc_hash(&encrypted));
@@ -364,6 +374,19 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_message_is_read_and_a_larger_one_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (size, is_accepted) in [(MAX_MESSAGE_SIZE, true), (MAX_MESSAGE_SIZE + 1, false)] {
+            let mut application = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            // Node A may hang up before the last byte.
+            std::thread::spawn(move || application.write_all(&vec![7; size]));
+            let length = read_message(&mut stream).ok().map(|message| message.len());
+            assert_eq!(length, is_accepted.then_some(size));
+        }
+    }
+
+    #[test]
     fn a_failed_connection_does_not_stop_node_b() {
         let mut hpke = Hpke::<HpkeLibcrux>::new(
             Mode::Base,
@@ -380,6 +403,16 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             assert!(receive_from_node_a(&mut hpke, &mut stream).is_err());
         }
+        // The third one never stops.
+        let mut stranger = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let endless =
+            std::thread::spawn(move || while stranger.write_all(&[7; 64 * 1024]).is_ok() {});
+        let (mut stream, _) = listener.accept().unwrap();
+        let error = receive_from_node_a(&mut hpke, &mut stream).unwrap_err();
+        assert_eq!(error.to_string(), "file too large");
+        drop(stream);
+        endless.join().unwrap();
+
         // Anyone can encrypt for Node B, so even a decrypted padding length may be wrong.
         assert_eq!(message_len(&[]), None);
         assert_eq!(message_len(&[7, 0, 4]), None);
