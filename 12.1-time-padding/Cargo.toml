@@ -1,0 +1,16 @@
+[package]
+name = "time-padding"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+chacha20poly1305 = "0.10"
+rand = "0.9"
+socket2 = "0.6"
+x-wing = { version = "0.1.0", features = ["getrandom", "zeroize"] }
+zeroize = "1"
+
+# Unoptimised cryptography would make the tests slow.
+[profile.dev]
+opt-level = 2
