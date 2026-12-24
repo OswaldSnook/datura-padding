@@ -9,10 +9,13 @@ This is a fixed copy of PoC 12 from the Datura Network (CC0). The packet format 
 | Empty | both nodes crash | arrives as an empty message |
 | 1 MB | cut off in 5 of 6 tries | 6 of 6 whole |
 | Sent in two parts, 50 ms apart | the second part is lost | arrives whole |
+| Someone connects to Node B and leaves, or sends nonsense | Node B crashes | prints an error and continues |
 
 `PACKET_SIZE` can now also be 1120 to 1215 or a small value such as 64, which did not compile before. `cargo test` checks every message size up to three packets.
 
-A message ends when the application closes the connection, or is quiet for half a second. An application that pauses for longer in the middle of a message still has it cut off.
+The encryption libraries are updated from 0.5 to 0.8.3, because the old versions have published security advisories.
+
+A message ends when the application closes the connection, or is quiet for half a second. An application that pauses for longer in the middle of a message still has it cut off. Node B handles one connection at a time, so a silent one blocks the others.
 
 ### Usage:
 ```

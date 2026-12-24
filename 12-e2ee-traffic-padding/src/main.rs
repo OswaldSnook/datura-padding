@@ -5,8 +5,9 @@
 //! sent in pieces of that one size, including the key exchange.
 
 use std::{
+    error::Error,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     time::Duration,
 };
@@ -49,7 +50,7 @@ fn calc_hash<T: Hash>(value: &T) -> u64 {
     hasher.finish()
 }
 
-fn send_equal_data_per_packet(stream: &mut TcpStream, data: &[u8]) -> usize {
+fn send_equal_data_per_packet(stream: &mut TcpStream, data: &[u8]) -> io::Result<usize> {
     /*
      * Returns amount of data sent.
      */
@@ -58,33 +59,31 @@ fn send_equal_data_per_packet(stream: &mut TcpStream, data: &[u8]) -> usize {
     let num_packets = data.len() / PACKET_SIZE;
     let mut start = 0;
     for _ in 0..num_packets {
-        stream
-            .write_all(&data[start..(start + PACKET_SIZE)])
-            .unwrap();
+        stream.write_all(&data[start..(start + PACKET_SIZE)])?;
         start += PACKET_SIZE;
     }
-    start
+    Ok(start)
 }
 
-fn read_message(stream: &mut TcpStream) -> Vec<u8> {
+fn read_message(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     /*
      * Reads everything the application sends. A single read may return any part of it, so a
      * short read does not mean that the message is over.
      */
-    stream.set_read_timeout(Some(END_OF_MESSAGE)).unwrap();
+    stream.set_read_timeout(Some(END_OF_MESSAGE))?;
     let mut message = Vec::new();
     let mut buffer = [0; PACKET_SIZE];
     loop {
         match stream.read(&mut buffer) {
-            Ok(0) => return message,
+            Ok(0) => return Ok(message),
             Ok(bytes_read) => message.extend(&buffer[..bytes_read]),
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 // The application may take its time before it starts.
                 if !message.is_empty() {
-                    return message;
+                    return Ok(message);
                 }
             }
-            Err(error) => panic!("cannot read the message: {error}"),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -102,14 +101,158 @@ fn add_padding(message: &mut Vec<u8>) -> usize {
     padding_len
 }
 
-fn padding_len(padded: &[u8]) -> usize {
+fn message_len(padded: &[u8]) -> Option<usize> {
     /*
-     * Reads the length of the padding from the end of a decrypted message.
+     * Returns the length of a decrypted message without its padding, or None if the sender put a
+     * padding length there that is not possible.
      */
-    let indicator = padded
-        .last_chunk()
-        .expect("a padded message holds an indicator");
-    u16::from_be_bytes(*indicator) as usize
+    let indicator = padded.last_chunk()?;
+    padded
+        .len()
+        .checked_sub(u16::from_be_bytes(*indicator) as usize)
+}
+
+// HpkeError cannot be converted into a boxed error
+fn describe(error: HpkeError) -> String {
+    format!("{error:?}")
+}
+
+fn receive_from_node_a(
+    hpke: &mut Hpke<HpkeLibcrux>,
+    stream: &mut TcpStream,
+) -> Result<(), Box<dyn Error>> {
+    let now = std::time::Instant::now();
+
+    let (server_private_key, server_public_key) =
+        hpke.generate_key_pair().map_err(describe)?.into_keys();
+    let mut padded_public_key: Vec<u8> = server_public_key.as_slice().to_vec();
+    // Use 0s for padding here, but should implement random bytes to hide
+    // the fact that this is a key.
+    // 1216 is X-Wing ecapsulation public key length.
+    padded_public_key.extend_from_slice(&[0_u8; KEM_PUBKEY_PADDING_AMOUNT]);
+    send_equal_data_per_packet(stream, &padded_public_key)?;
+    println!(
+        "[Node B] Sent encapsulation key to Node A in {:?}",
+        now.elapsed()
+    );
+
+    // Receive padded ciphertext.
+
+    let mut padded_ciphertext: Vec<u8> = Vec::new();
+    for _ in 0..NUM_PACKETS_KEM_CIPHERTEXT {
+        let mut packet_buf: [u8; PACKET_SIZE] = [0; PACKET_SIZE];
+        stream.read_exact(&mut packet_buf)?;
+        padded_ciphertext.extend(packet_buf);
+    }
+
+    println!("[Node B] Received ciphertext from Node A");
+
+    // X-Wing ciphertext len is 1120 bytes, so chop of extra padding
+    let ciphertext = &padded_ciphertext[..CIPHERTEXT_LEN];
+
+    let now = std::time::Instant::now();
+    let mut receiver_context = hpke
+        .setup_receiver(ciphertext, &server_private_key, b"", None, None, None)
+        .map_err(describe)?;
+    println!("[Node B] Derived shared secret in {:?}", now.elapsed());
+
+    // Process encrypted data
+
+    let mut encrypted: Vec<u8> = vec![];
+
+    // Node A closes the connection after the last packet.
+    stream.read_to_end(&mut encrypted)?;
+
+    println!("[Node B] Encrypted size: {} bytes", encrypted.len());
+    println!("[Node B] Encrypted hash: {}", calc_hash(&encrypted));
+
+    let now = std::time::Instant::now();
+    let decrypted: Vec<u8> = receiver_context.open(b"", &encrypted).map_err(describe)?;
+    println!("[Node B] Decrypted data in {:?}", now.elapsed());
+    let decrypted_len = decrypted.len();
+
+    let message_len = message_len(&decrypted).ok_or("invalid padding length")?;
+
+    println!("[Node B] Decrypted size: {} bytes", decrypted_len);
+    println!("[Node B] Decrypted hash: {}", calc_hash(&decrypted));
+    println!("[Node B] Len padding: {}", decrypted_len - message_len);
+    println!("[Node B] Message size: {message_len} bytes");
+    println!("\n");
+    Ok(())
+}
+
+fn send_to_node_b(
+    hpke: &mut Hpke<HpkeLibcrux>,
+    recv_stream: &mut TcpStream,
+    server_listen_port: i32,
+) -> Result<(), Box<dyn Error>> {
+    // Connection bewteen Node A and Node B
+    let mut send_stream = TcpStream::connect(format!("127.0.0.1:{}", server_listen_port))?;
+
+    // Receive KEM pubkey and setup ciphertext
+    let mut padded_public_key: Vec<u8> = Vec::new();
+    for _ in 0..NUM_PACKETS_KEM_PUBKEY {
+        let mut packet_buf: [u8; PACKET_SIZE] = [0; PACKET_SIZE];
+        send_stream.read_exact(&mut packet_buf)?;
+        padded_public_key.extend(packet_buf);
+    }
+
+    println!("[Node A] Received encapsulation key from Node B");
+
+    let now = std::time::Instant::now();
+
+    let server_public_key = HpkePublicKey::new(padded_public_key[..KEM_PUBKEY_LEN].to_vec());
+    let (ciphertext, mut sender_context) = hpke
+        .setup_sender(&server_public_key, b"", None, None, None)
+        .map_err(describe)?;
+
+    let mut padded_ciphertext: Vec<u8> = Vec::new();
+    padded_ciphertext.extend_from_slice(&ciphertext);
+    padded_ciphertext.extend_from_slice(&[0_u8; KEM_C_PADDING_AMOUNT]);
+
+    // Send ciphertext to server
+    send_equal_data_per_packet(&mut send_stream, &padded_ciphertext)?;
+    println!(
+        "[Node A] Created and sent KEM ciphertext to Node B in {:?}",
+        now.elapsed()
+    );
+
+    let now = std::time::Instant::now();
+
+    let mut msg = read_message(recv_stream)?;
+
+    println!("[Node A] Received data to send in {:?}", now.elapsed());
+
+    // Encrypted packet format:
+    // data
+    // padding (0 to PACKET_SIZE - 1 bytes)
+    // len_padding (2 bytes)
+    // AEAD tag (16 bytes)
+
+    let padding_len = add_padding(&mut msg);
+    let msg_len = msg.len();
+
+    let now = std::time::Instant::now();
+    // No AAD
+    let msg_encrypted: Vec<u8> = sender_context.seal(b"", &msg).map_err(describe)?;
+    println!("[Node A] Encrypted padded data in {:?}", now.elapsed());
+
+    println!("[Node A] Unencrypted size: {msg_len} bytes");
+    println!("[Node A] Unencrypted hash: {}", calc_hash(&msg));
+    println!("[Node A] Encrypted size: {} bytes", msg_encrypted.len());
+    println!("[Node A] Encrypted hash: {}", calc_hash(&msg_encrypted));
+    println!("[Node A] Number of padding bytes: {padding_len}");
+
+    let num_packets = msg_encrypted.len() / PACKET_SIZE;
+
+    let now = std::time::Instant::now();
+    println!("[Node A] Sending {num_packets} packets");
+
+    let bytes_sent = send_equal_data_per_packet(&mut send_stream, &msg_encrypted)?;
+
+    println!("[Node A] Sent {} bytes in {:?}", bytes_sent, now.elapsed());
+    println!("\n");
+    Ok(())
 }
 
 fn main() {
@@ -141,67 +284,10 @@ fn main() {
 
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-
-            let now = std::time::Instant::now();
-
-            let (server_private_key, server_public_key) =
-                hpke.generate_key_pair().unwrap().into_keys();
-            let mut padded_public_key: Vec<u8> = server_public_key.as_slice().to_vec();
-            // Use 0s for padding here, but should implement random bytes to hide
-            // the fact that this is a key.
-            // 1216 is X-Wing ecapsulation public key length.
-            padded_public_key.extend_from_slice(&[0_u8; KEM_PUBKEY_PADDING_AMOUNT]);
-            send_equal_data_per_packet(&mut stream, &padded_public_key);
-            println!(
-                "[Node B] Sent encapsulation key to Node A in {:?}",
-                now.elapsed()
-            );
-
-            // Receive padded ciphertext.
-
-            let mut padded_ciphertext: Vec<u8> = Vec::new();
-            for _ in 0..NUM_PACKETS_KEM_CIPHERTEXT {
-                let mut packet_buf: [u8; PACKET_SIZE] = [0; PACKET_SIZE];
-                stream.read_exact(&mut packet_buf).unwrap();
-                padded_ciphertext.extend(packet_buf);
+            // Anyone can connect, so a failed connection must not stop the node.
+            if let Err(error) = receive_from_node_a(&mut hpke, &mut stream) {
+                eprintln!("[Node B] Connection failed: {error}");
             }
-
-            println!("[Node B] Received ciphertext from Node A");
-
-            // X-Wing ciphertext len is 1120 bytes, so chop of extra padding
-            let ciphertext = &padded_ciphertext[..CIPHERTEXT_LEN];
-
-            let now = std::time::Instant::now();
-            let mut receiver_context = hpke
-                .setup_receiver(ciphertext, &server_private_key, b"", None, None, None)
-                .unwrap();
-            println!("[Node B] Derived shared secret in {:?}", now.elapsed());
-
-            // Process encrypted data
-
-            let mut encrypted: Vec<u8> = vec![];
-
-            // Node A closes the connection after the last packet.
-            stream.read_to_end(&mut encrypted).unwrap();
-
-            println!("[Node B] Encrypted size: {} bytes", encrypted.len());
-            println!("[Node B] Encrypted hash: {}", calc_hash(&encrypted));
-
-            let now = std::time::Instant::now();
-            let decrypted: Vec<u8> = receiver_context.open(b"", &encrypted).unwrap();
-            println!("[Node B] Decrypted data in {:?}", now.elapsed());
-            let decrypted_len = decrypted.len();
-
-            let len_padding = padding_len(&decrypted);
-
-            println!("[Node B] Decrypted size: {} bytes", decrypted_len);
-            println!("[Node B] Decrypted hash: {}", calc_hash(&decrypted));
-            println!("[Node B] Len padding: {len_padding}");
-            println!(
-                "[Node B] Message size: {} bytes",
-                decrypted_len - len_padding
-            );
-            println!("\n");
         }
     } else {
         // client Node A
@@ -216,75 +302,9 @@ fn main() {
 
         for stream in listener.incoming() {
             let mut recv_stream = stream.unwrap();
-
-            // Connection bewteen Node A and Node B
-            let mut send_stream =
-                TcpStream::connect(format!("127.0.0.1:{}", server_listen_port)).unwrap();
-
-            // Receive KEM pubkey and setup ciphertext
-            let mut padded_public_key: Vec<u8> = Vec::new();
-            for _ in 0..NUM_PACKETS_KEM_PUBKEY {
-                let mut packet_buf: [u8; PACKET_SIZE] = [0; PACKET_SIZE];
-                send_stream.read_exact(&mut packet_buf).unwrap();
-                padded_public_key.extend(packet_buf);
+            if let Err(error) = send_to_node_b(&mut hpke, &mut recv_stream, server_listen_port) {
+                eprintln!("[Node A] Connection failed: {error}");
             }
-
-            println!("[Node A] Received encapsulation key from Node B");
-
-            let now = std::time::Instant::now();
-
-            let server_public_key =
-                HpkePublicKey::new(padded_public_key[..KEM_PUBKEY_LEN].to_vec());
-            let (ciphertext, mut sender_context) = hpke
-                .setup_sender(&server_public_key, b"", None, None, None)
-                .unwrap();
-
-            let mut padded_ciphertext: Vec<u8> = Vec::new();
-            padded_ciphertext.extend_from_slice(&ciphertext);
-            padded_ciphertext.extend_from_slice(&[0_u8; KEM_C_PADDING_AMOUNT]);
-
-            // Send ciphertext to server
-            send_equal_data_per_packet(&mut send_stream, &padded_ciphertext);
-            println!(
-                "[Node A] Created and sent KEM ciphertext to Node B in {:?}",
-                now.elapsed()
-            );
-
-            let now = std::time::Instant::now();
-
-            let mut msg = read_message(&mut recv_stream);
-
-            println!("[Node A] Received data to send in {:?}", now.elapsed());
-
-            // Encrypted packet format:
-            // data
-            // padding (0 to PACKET_SIZE - 1 bytes)
-            // len_padding (2 bytes)
-            // AEAD tag (16 bytes)
-
-            let padding_len = add_padding(&mut msg);
-            let msg_len = msg.len();
-
-            let now = std::time::Instant::now();
-            // No AAD
-            let msg_encrypted: Vec<u8> = sender_context.seal(b"", &msg).unwrap();
-            println!("[Node A] Encrypted padded data in {:?}", now.elapsed());
-
-            println!("[Node A] Unencrypted size: {msg_len} bytes");
-            println!("[Node A] Unencrypted hash: {}", calc_hash(&msg));
-            println!("[Node A] Encrypted size: {} bytes", msg_encrypted.len());
-            println!("[Node A] Encrypted hash: {}", calc_hash(&msg_encrypted));
-            println!("[Node A] Number of padding bytes: {padding_len}");
-
-            let num_packets = msg_encrypted.len() / PACKET_SIZE;
-
-            let now = std::time::Instant::now();
-            println!("[Node A] Sending {num_packets} packets");
-
-            let bytes_sent = send_equal_data_per_packet(&mut send_stream, &msg_encrypted);
-
-            println!("[Node A] Sent {} bytes in {:?}", bytes_sent, now.elapsed());
-            println!("\n");
         }
     }
 }
@@ -321,7 +341,7 @@ mod tests {
             assert_eq!(encrypted.len() / PACKET_SIZE, needed.div_ceil(PACKET_SIZE));
 
             let decrypted = receiver.open(b"", &encrypted).unwrap();
-            let received = &decrypted[..decrypted.len() - padding_len(&decrypted)];
+            let received = &decrypted[..message_len(&decrypted).unwrap()];
             assert_eq!(received, message, "size {size}");
         }
     }
@@ -339,7 +359,30 @@ mod tests {
             // Returned instead of dropped: the message has to end even if nobody closes it.
             application
         });
-        assert_eq!(read_message(&mut stream), [7; 3000]);
+        assert_eq!(read_message(&mut stream).unwrap(), [7; 3000]);
         drop(writer.join().unwrap());
+    }
+
+    #[test]
+    fn a_failed_connection_does_not_stop_node_b() {
+        let mut hpke = Hpke::<HpkeLibcrux>::new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha256,
+            AeadAlgorithm::ChaCha20Poly1305,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // One stranger leaves at once, the other sends nonsense.
+        for nonsense in [0, 3 * PACKET_SIZE] {
+            let mut stranger = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            stranger.write_all(&vec![7; nonsense]).unwrap();
+            stranger.shutdown(std::net::Shutdown::Write).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(receive_from_node_a(&mut hpke, &mut stream).is_err());
+        }
+        // Anyone can encrypt for Node B, so even a decrypted padding length may be wrong.
+        assert_eq!(message_len(&[]), None);
+        assert_eq!(message_len(&[7, 0, 4]), None);
+        assert_eq!(message_len(&[7, 0, 2]), Some(1));
     }
 }
