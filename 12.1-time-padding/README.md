@@ -55,7 +55,7 @@ Measured on an Apple M1 over loopback. Not yet tested on Debian or a real networ
 
 - An observer still sees when a session starts, and its rough size. Only `always-on` hides that, at about 11 GB per day for 1 Mbit/s.
 - The packets that announce a session can be recognised. They follow a fixed schedule, so they do not show whether a link is busy.
-- Lost packets are detected but not resent, so large transfers will fail on a lossy link. Resending belongs to the transport in issue #161.
+- Lost packets are detected but not resent, so large transfers will fail on a lossy link. If the first packet of a stream is lost, the service never sees that stream. Resending belongs to the transport in issue #161.
 - A receiver that restarts has a new key, so its senders must be restarted with the new descriptor.
 - If a node's key is stolen, recorded traffic to it can be decrypted. Node keys need regular rotation.
 - During a flood of junk, new sessions rarely get through, and strangers can fill all 1024 session slots. With 64 sessions they can also fill the 256 connections to the service, because each session is guaranteed 4. All of this needs the PoW limits of PoC 6. Above roughly 25,000-60,000 junk packets per second, open sessions fail too.

@@ -34,6 +34,9 @@ const SOCKET_BUFFER: usize = 1024 * 1024;
 const ARRIVAL_BACKLOG: usize = 4096;
 /// How long the local service may block a connection attempt or a write.
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Answer bytes to read before each write, at most. Far more than the write itself, so a service may
+/// answer with much more than it receives.
+const MAX_READY_ANSWER: u64 = 256 * 1024;
 /// How long a service may keep answering after a stream ended. Without a limit, a sender could ask
 /// for an endless answer and keep its place even after its session is gone.
 const MAX_ANSWER_TIME: Duration = Duration::from_secs(60);
@@ -194,7 +197,10 @@ fn write_stream(service: SocketAddr, frames: QueueOutput<Frame>) -> Result<TcpSt
     SockRef::from(&stream).set_linger(Some(Duration::ZERO))?;
     for frame in frames {
         match frame {
-            Frame::Data(body) => stream.write_all(&body)?,
+            Frame::Data(body) => {
+                discard_ready_answers(&mut stream)?;
+                stream.write_all(&body)?;
+            }
             Frame::End => {
                 SockRef::from(&stream).set_linger(None)?;
                 stream.shutdown(Shutdown::Write)?;
@@ -206,7 +212,7 @@ fn write_stream(service: SocketAddr, frames: QueueOutput<Frame>) -> Result<TcpSt
     Err(ErrorKind::ConnectionAborted.into())
 }
 
-/// Reads what the service answers, for at most `limit`.
+/// Reads what the service still answers after the stream ended, for at most `limit`.
 ///
 /// Traffic flows one way, so an answer has nowhere to go. It still has to be read: closing a
 /// connection with unread data can cut off what the service receives.
@@ -217,6 +223,18 @@ fn discard_answer(mut stream: TcpStream, limit: Duration) {
         while started.elapsed() < limit && stream.read(&mut answer).is_ok_and(|length| length > 0) {
         }
     }
+}
+
+/// Reads what the service has answered so far, without waiting for more.
+///
+/// A service that answers while it still receives would otherwise get stuck on its full buffers,
+/// stop reading, and be cut off.
+fn discard_ready_answers(stream: &mut TcpStream) -> Result<()> {
+    stream.set_nonblocking(true)?;
+    // Limited, because an endless answer must not keep the stream from being written. The error
+    // that ends the copy usually means that nothing is left; a real one shows up in the next write.
+    let _ = std::io::copy(&mut stream.take(MAX_READY_ANSWER), &mut std::io::sink());
+    stream.set_nonblocking(false)
 }
 
 /// A datagram, its sender, and when it arrived.
@@ -369,6 +387,26 @@ mod tests {
             .unwrap();
         service.read_to_string(&mut received).unwrap();
         assert_eq!(received, sent);
+    }
+
+    #[test]
+    fn a_service_that_answers_while_it_receives_is_not_cut_off() {
+        let node = TestNode::new();
+        let (frames_in, frames_out) = sync_channel(STREAM_BACKLOG);
+        let service = node.receiver.service;
+        let writer = thread::spawn(move || write_stream(service, frames_out).map(|_| ()));
+        let (mut echo, _) = node.listener.accept().unwrap();
+        thread::spawn(move || {
+            // Slow at first, so that writing has to wait as well.
+            thread::sleep(Duration::from_millis(300));
+            std::io::copy(&mut echo.try_clone().unwrap(), &mut echo)
+        });
+        // Far more than the kernel can buffer.
+        for _ in 0..20_000 {
+            frames_in.send(Frame::Data(vec![7; 1000])).unwrap();
+        }
+        frames_in.send(Frame::End).unwrap();
+        assert!(writer.join().unwrap().is_ok());
     }
 
     #[test]
