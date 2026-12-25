@@ -285,3 +285,18 @@ Fourteenth round, no new features:
 - **Tests on a busy machine:** 20 runs, four at a time, all passed.
 - **Memory attack:** 1,000 sessions with full reorder buffers took 90 MB. 48 streams to a service that never reads took 19 MB.
 - **X-Wing:** still a draft. The library follows version 06, and the newest is version 11 (September 2026). The test vectors of version 11 match the ones the library is tested with, so nothing has to change.
+
+Fifteenth round, no new features. This time the code was broken on purpose, automatically and one spot at a time, to see what the tests notice:
+
+| Program | Changes that compile | Missed before | Missed now |
+|---|---|---|---|
+| 12.1 | 209 | 66 | 19 |
+| PoC 12 | 39 | 19 | 8 |
+
+- **The worst gap:** with the time padding of 12.1 removed, all 37 tests still passed. Only the `attack` command would have shown it. No test noticed either when all sessions used the same key, when recorded packets were accepted again, or when a stream with a hole was reported as complete.
+- **The program was right** in every one of these cases. 12.1 has 46 tests now.
+- **One fault in 12.1, found because a new test got stuck once:** a service that is stuck and then catches up can miss that its stream was cut off, and waits forever. Before, 8 of 48 such services were never told. Now it is 0 of 60, because the node waits 1 second before it resets the connection. The service never took the stream for complete.
+- **The cause is macOS:** a script without any of this code loses the reset in 64 of 240 tries, and in none of 240 with a short wait. Not tested on Linux.
+- **What is still missed** makes no practical difference (a limit that is off by one), is hard to test (wiping a key from memory), or was tried with the real programs instead (arguments, the 64 MB limit).
+- **PoC 12, silent connections:** one connection that said nothing blocked Node A or Node B for as long as it stayed open. It is dropped after 30 seconds now. Node A also reads the whole message before it connects to Node B, so a slow application no longer occupies Node B. An original Node A connects first, so its application has 30 seconds to start.
+- **Still open in PoC 12:** a stranger who connects again and again, or sends one byte at a time, can still hold up Node B. That needs connections side by side, which is a new feature.
