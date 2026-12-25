@@ -9,7 +9,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hpke_rs::{hpke_types::*, *};
@@ -26,6 +26,9 @@ const _: () = assert!(PACKET_SIZE < u16::MAX as usize);
 // A message ends when the application closes the connection or is quiet for this long. Some
 // versions of netcat keep the connection open after the end of the file.
 const END_OF_MESSAGE: Duration = Duration::from_millis(500);
+// The nodes handle one connection at a time, so a silent one must not keep the others waiting
+// forever
+const MAX_SILENCE: Duration = Duration::from_secs(30);
 // Node B has to keep a whole message to decrypt it. Without a limit, anyone could fill its memory
 const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
@@ -38,12 +41,18 @@ const NUM_PACKETS_KEM_CIPHERTEXT: usize = CIPHERTEXT_LEN.div_ceil(PACKET_SIZE);
 const KEM_PUBKEY_PADDING_AMOUNT: usize = NUM_PACKETS_KEM_PUBKEY * PACKET_SIZE - KEM_PUBKEY_LEN;
 const KEM_C_PADDING_AMOUNT: usize = NUM_PACKETS_KEM_CIPHERTEXT * PACKET_SIZE - CIPHERTEXT_LEN;
 
-fn usage_and_die() {
+fn usage_and_die() -> ! {
     eprintln!("Usage:");
     eprintln!();
     eprintln!("cargo run -- server [server-listen-port]");
     eprintln!("cargo run -- client [client-listen-port] [server-listen-port]");
     std::process::exit(-1);
+}
+
+fn port_or_die(args: &[String], index: usize) -> u16 {
+    args.get(index)
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| usage_and_die())
 }
 
 fn calc_hash<T: Hash>(value: &T) -> u64 {
@@ -67,11 +76,12 @@ fn send_equal_data_per_packet(stream: &mut TcpStream, data: &[u8]) -> io::Result
     Ok(start)
 }
 
-fn read_message(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+fn read_message(stream: &mut TcpStream, max_silence: Duration) -> io::Result<Vec<u8>> {
     /*
      * Reads everything the application sends. A single read may return any part of it, so a
      * short read does not mean that the message is over.
      */
+    let started = Instant::now();
     stream.set_read_timeout(Some(END_OF_MESSAGE))?;
     let mut message = Vec::new();
     let mut buffer = [0; PACKET_SIZE];
@@ -83,9 +93,12 @@ fn read_message(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
             }
             Ok(bytes_read) => message.extend(&buffer[..bytes_read]),
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                // The application may take its time before it starts.
                 if !message.is_empty() {
                     return Ok(message);
+                }
+                // The application may take some time before it starts.
+                if started.elapsed() >= max_silence {
+                    return Err(ErrorKind::TimedOut.into());
                 }
             }
             Err(error) => return Err(error),
@@ -125,8 +138,10 @@ fn describe(error: HpkeError) -> String {
 fn receive_from_node_a(
     hpke: &mut Hpke<HpkeLibcrux>,
     stream: &mut TcpStream,
+    max_silence: Duration,
 ) -> Result<(), Box<dyn Error>> {
-    let now = std::time::Instant::now();
+    stream.set_read_timeout(Some(max_silence))?;
+    let now = Instant::now();
 
     let (server_private_key, server_public_key) =
         hpke.generate_key_pair().map_err(describe)?.into_keys();
@@ -155,7 +170,7 @@ fn receive_from_node_a(
     // X-Wing ciphertext len is 1120 bytes, so chop of extra padding
     let ciphertext = &padded_ciphertext[..CIPHERTEXT_LEN];
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let mut receiver_context = hpke
         .setup_receiver(ciphertext, &server_private_key, b"", None, None, None)
         .map_err(describe)?;
@@ -176,7 +191,7 @@ fn receive_from_node_a(
     println!("[Node B] Encrypted size: {} bytes", encrypted.len());
     println!("[Node B] Encrypted hash: {}", calc_hash(&encrypted));
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let decrypted: Vec<u8> = receiver_context.open(b"", &encrypted).map_err(describe)?;
     println!("[Node B] Decrypted data in {:?}", now.elapsed());
     let decrypted_len = decrypted.len();
@@ -194,8 +209,15 @@ fn receive_from_node_a(
 fn send_to_node_b(
     hpke: &mut Hpke<HpkeLibcrux>,
     recv_stream: &mut TcpStream,
-    server_listen_port: i32,
+    server_listen_port: u16,
 ) -> Result<(), Box<dyn Error>> {
+    let now = Instant::now();
+
+    // Before connecting to Node B, which would otherwise have to wait for the application as well
+    let mut msg = read_message(recv_stream, MAX_SILENCE)?;
+
+    println!("[Node A] Received data to send in {:?}", now.elapsed());
+
     // Connection bewteen Node A and Node B
     let mut send_stream = TcpStream::connect(format!("127.0.0.1:{}", server_listen_port))?;
 
@@ -209,7 +231,7 @@ fn send_to_node_b(
 
     println!("[Node A] Received encapsulation key from Node B");
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
 
     let server_public_key = HpkePublicKey::new(padded_public_key[..KEM_PUBKEY_LEN].to_vec());
     let (ciphertext, mut sender_context) = hpke
@@ -227,12 +249,6 @@ fn send_to_node_b(
         now.elapsed()
     );
 
-    let now = std::time::Instant::now();
-
-    let mut msg = read_message(recv_stream)?;
-
-    println!("[Node A] Received data to send in {:?}", now.elapsed());
-
     // Encrypted packet format:
     // data
     // padding (0 to PACKET_SIZE - 1 bytes)
@@ -242,7 +258,7 @@ fn send_to_node_b(
     let padding_len = add_padding(&mut msg);
     let msg_len = msg.len();
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     // No AAD
     let msg_encrypted: Vec<u8> = sender_context.seal(b"", &msg).map_err(describe)?;
     println!("[Node A] Encrypted padded data in {:?}", now.elapsed());
@@ -255,7 +271,7 @@ fn send_to_node_b(
 
     let num_packets = msg_encrypted.len() / PACKET_SIZE;
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     println!("[Node A] Sending {num_packets} packets");
 
     let bytes_sent = send_equal_data_per_packet(&mut send_stream, &msg_encrypted)?;
@@ -269,12 +285,9 @@ fn main() {
     println!("PACKET_SIZE is {PACKET_SIZE}");
     let args: Vec<String> = std::env::args().collect();
 
-    if args.len() < 2 {
-        usage_and_die();
-    }
-
-    let role = &args[1]; // server (node B) or client (node A)
-    if role.to_lowercase() != "server" && role.to_lowercase() != "client" {
+    // server (node B) or client (node A)
+    let role = args.get(1).map(|role| role.to_lowercase());
+    if !matches!(role.as_deref(), Some("server" | "client")) {
         usage_and_die();
     }
 
@@ -285,24 +298,24 @@ fn main() {
         AeadAlgorithm::ChaCha20Poly1305,
     );
 
-    if role == "server" {
+    if role.as_deref() == Some("server") {
         // Node B
 
-        let server_listen_port: i32 = args[2].parse().unwrap();
+        let server_listen_port = port_or_die(&args, 2);
         let listener = TcpListener::bind(format!("127.0.0.1:{}", server_listen_port)).unwrap();
         println!("[Node B] Listening on {server_listen_port}");
 
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             // Anyone can connect, so a failed connection must not stop the node.
-            if let Err(error) = receive_from_node_a(&mut hpke, &mut stream) {
+            if let Err(error) = receive_from_node_a(&mut hpke, &mut stream, MAX_SILENCE) {
                 eprintln!("[Node B] Connection failed: {error}");
             }
         }
     } else {
         // client Node A
-        let client_listen_port: i32 = args[2].parse().unwrap();
-        let server_listen_port: i32 = args[3].parse().unwrap();
+        let client_listen_port = port_or_die(&args, 2);
+        let server_listen_port = port_or_die(&args, 3);
 
         println!("[Node A] Listening on {client_listen_port}");
         println!("[Node A] Will connect to Node B on {server_listen_port}");
@@ -369,7 +382,7 @@ mod tests {
             // Returned instead of dropped: the message has to end even if nobody closes it.
             application
         });
-        assert_eq!(read_message(&mut stream).unwrap(), [7; 3000]);
+        assert_eq!(read_message(&mut stream, MAX_SILENCE).unwrap(), [7; 3000]);
         drop(writer.join().unwrap());
     }
 
@@ -381,8 +394,38 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             // Node A may hang up before the last byte.
             std::thread::spawn(move || application.write_all(&vec![7; size]));
-            let length = read_message(&mut stream).ok().map(|message| message.len());
+            let message = read_message(&mut stream, MAX_SILENCE).ok();
+            let length = message.map(|message| message.len());
             assert_eq!(length, is_accepted.then_some(size));
+        }
+    }
+
+    #[test]
+    fn both_nodes_together_deliver_messages() {
+        let new_hpke = || {
+            Hpke::<HpkeLibcrux>::new(
+                Mode::Base,
+                KemAlgorithm::XWingDraft06,
+                KdfAlgorithm::HkdfSha256,
+                AeadAlgorithm::ChaCha20Poly1305,
+            )
+        };
+        let node_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = node_b.local_addr().unwrap().port();
+        let node_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        for size in [0, 1, PACKET_SIZE, 100_000] {
+            let mut application = TcpStream::connect(node_a.local_addr().unwrap()).unwrap();
+            let (mut stream, _) = node_a.accept().unwrap();
+            std::thread::spawn(move || application.write_all(&vec![7; size]));
+            let sending = std::thread::spawn(move || {
+                let sent = send_to_node_b(&mut new_hpke(), &mut stream, port);
+                sent.map_err(|error| error.to_string())
+            });
+            let (mut stream, _) = node_b.accept().unwrap();
+            // Succeeds only if the message arrives whole, because it is authenticated.
+            let received = receive_from_node_a(&mut new_hpke(), &mut stream, MAX_SILENCE);
+            assert_eq!(received.map_err(|error| error.to_string()), Ok(()));
+            assert_eq!(sending.join().unwrap(), Ok(()));
         }
     }
 
@@ -401,17 +444,24 @@ mod tests {
             stranger.write_all(&vec![7; nonsense]).unwrap();
             stranger.shutdown(std::net::Shutdown::Write).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
-            assert!(receive_from_node_a(&mut hpke, &mut stream).is_err());
+            assert!(receive_from_node_a(&mut hpke, &mut stream, MAX_SILENCE).is_err());
         }
         // The third one never stops.
         let mut stranger = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let endless =
             std::thread::spawn(move || while stranger.write_all(&[7; 64 * 1024]).is_ok() {});
         let (mut stream, _) = listener.accept().unwrap();
-        let error = receive_from_node_a(&mut hpke, &mut stream).unwrap_err();
+        let error = receive_from_node_a(&mut hpke, &mut stream, MAX_SILENCE).unwrap_err();
         assert_eq!(error.to_string(), "file too large");
         drop(stream);
         endless.join().unwrap();
+        // The fourth one says nothing, to either node.
+        let _stranger = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let max_silence = Duration::from_millis(600);
+        assert!(receive_from_node_a(&mut hpke, &mut stream, max_silence).is_err());
+        let error = read_message(&mut stream, max_silence).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
 
         // Anyone can encrypt for Node B, so even a decrypted padding length may be wrong.
         assert_eq!(message_len(&[]), None);

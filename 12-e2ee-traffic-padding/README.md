@@ -11,12 +11,14 @@ This is a fixed copy of PoC 12 from the Datura Network (CC0). The packet format 
 | Sent in two parts, 50 ms apart | the second part is lost | arrives whole |
 | Someone connects to Node B and leaves, or sends nonsense | Node B crashes | prints an error and continues |
 | Endless data to Node B | keeps all of it in memory | refused above 64 MB |
+| A connection to either node that says nothing | blocks everyone else forever | dropped after 30 seconds |
+| Missing or wrong arguments | crash | shows the usage |
 
 `PACKET_SIZE` can now also be 1120 to 1215 or a small value such as 64, which did not compile before. `cargo test` checks every message size up to three packets.
 
 The encryption libraries are updated from 0.5 to 0.8.3, because the old versions have published security advisories.
 
-A message ends when the application closes the connection, or is quiet for half a second. An application that pauses for longer in the middle of a message still has it cut off. A message can be at most 64 MB, because Node B has to hold all of it to decrypt it. Node B handles one connection at a time, so a silent one blocks the others.
+A message ends when the application closes the connection, or is quiet for half a second. An application that pauses for longer in the middle of a message still has it cut off. A message can be at most 64 MB, because Node B has to hold all of it to decrypt it. Each node handles one connection at a time, so a silent one delays the others for up to 30 seconds, and strangers who keep connecting to Node B can still hold it up.
 
 ### Usage:
 ```
@@ -68,9 +70,9 @@ $ nc 127.0.0.1 5555 < file.big
 
 # (Window 3, client)
 ...
+[Node A] Received data to send in 25.397µs
 [Node A] Received encapsulation key from Node B
 [Node A] Created and sent KEM ciphertext to Node B in 5.523482ms
-[Node A] Received data to send in 25.397µs
 [Node A] Encrypted padded data in 859µs
 [Node A] Unencrypted size: 9343 bytes
 [Node A] Unencrypted hash: 6002068591939699001
@@ -102,9 +104,9 @@ $ nc 127.0.0.1 5555 < file.small
 
 
 # (Window 3, client)
+[Node A] Received data to send in 19.356µs
 [Node A] Received encapsulation key from Node B
 [Node A] Created and sent KEM ciphertext to Node B in 5.287049ms
-[Node A] Received data to send in 19.356µs
 [Node A] Encrypted padded data in 558.868µs
 [Node A] Unencrypted size: 3995 bytes
 [Node A] Unencrypted hash: 5478095654138720446
