@@ -40,6 +40,9 @@ const MAX_READY_ANSWER: u64 = 256 * 1024;
 /// How long a service may keep answering after a stream ended. Without a limit, a sender could ask
 /// for an endless answer and keep its place even after its session is gone.
 const MAX_ANSWER_TIME: Duration = Duration::from_secs(60);
+/// How long to wait before a stream that was cut off is reset. A service that was stuck and catches
+/// up at that very moment can miss the reset, at least on macOS, and would then wait forever.
+const RESET_DELAY: Duration = Duration::from_secs(1);
 /// How often the streams of silent sessions are cleaned up.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the receiving node may print what happened. Strangers decide how many sessions and
@@ -136,14 +139,20 @@ impl Receiver {
             .spawn(move || {
                 let _place = place;
                 let started = Instant::now();
-                match write_stream(service, frames_out) {
-                    Ok(stream) => {
+                let mut stream = connect(service);
+                // The node notices when the queue is closed.
+                let is_complete = stream
+                    .as_mut()
+                    .is_ok_and(|stream| write_stream(stream, frames_out).is_ok());
+                match stream {
+                    Ok(stream) if is_complete => {
                         endings.complete.fetch_add(1, Ordering::Relaxed);
                         discard_answer(stream, MAX_ANSWER_TIME);
                     }
-                    // The node notices that the queue is closed.
-                    Err(_) => {
+                    cut_off => {
                         endings.cut_off.fetch_add(1, Ordering::Relaxed);
+                        thread::sleep(RESET_DELAY);
+                        drop(cut_off);
                     }
                 }
                 thread::sleep(MIN_STREAM_TIME.saturating_sub(started.elapsed()));
@@ -187,24 +196,26 @@ impl Receiver {
     }
 }
 
-/// Writes one stream to the local service, and returns the connection once the service has it all.
-///
-/// Unless the stream ends with [`Frame::End`], the connection is reset instead of closed.
-/// Otherwise the service would take a stream that was cut off for a complete one.
-fn write_stream(service: SocketAddr, frames: QueueOutput<Frame>) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect_timeout(&service, SERVICE_TIMEOUT)?;
+/// Connects to the local service. Unless [`write_stream`] succeeds, the connection is reset instead
+/// of closed. Otherwise the service would take a stream that was cut off for a complete one.
+fn connect(service: SocketAddr) -> Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&service, SERVICE_TIMEOUT)?;
     stream.set_write_timeout(Some(SERVICE_TIMEOUT))?;
     SockRef::from(&stream).set_linger(Some(Duration::ZERO))?;
+    Ok(stream)
+}
+
+/// Writes one stream to the local service. Fails unless the stream ends with [`Frame::End`].
+fn write_stream(stream: &mut TcpStream, frames: QueueOutput<Frame>) -> Result<()> {
     for frame in frames {
         match frame {
             Frame::Data(body) => {
-                discard_ready_answers(&mut stream)?;
+                discard_ready_answers(stream)?;
                 stream.write_all(&body)?;
             }
             Frame::End => {
-                SockRef::from(&stream).set_linger(None)?;
-                stream.shutdown(Shutdown::Write)?;
-                return Ok(stream);
+                SockRef::from(&*stream).set_linger(None)?;
+                return stream.shutdown(Shutdown::Write);
             }
             Frame::Abort | Frame::Decoy => break,
         }
@@ -394,7 +405,10 @@ mod tests {
         let node = TestNode::new();
         let (frames_in, frames_out) = sync_channel(STREAM_BACKLOG);
         let service = node.receiver.service;
-        let writer = thread::spawn(move || write_stream(service, frames_out).map(|_| ()));
+        let writer = thread::spawn(move || {
+            let mut stream = connect(service)?;
+            write_stream(&mut stream, frames_out).map(|()| stream)
+        });
         let (mut echo, _) = node.listener.accept().unwrap();
         thread::spawn(move || {
             // Slow at first, so that writing has to wait as well.
@@ -406,7 +420,61 @@ mod tests {
             frames_in.send(Frame::Data(vec![7; 1000])).unwrap();
         }
         frames_in.send(Frame::End).unwrap();
-        assert!(writer.join().unwrap().is_ok());
+        let stream = writer.join().unwrap().unwrap();
+        // A service that stops reading must not keep its place forever.
+        assert_eq!(stream.write_timeout().unwrap(), Some(SERVICE_TIMEOUT));
+        // Closing the connection must not throw away what is still on its way.
+        assert_eq!(SockRef::from(&stream).linger().unwrap(), None);
+    }
+
+    #[test]
+    fn a_service_that_is_slow_to_read_gets_everything_after_the_end() {
+        for closes_its_side in [true, false] {
+            let mut node = TestNode::new();
+            node.send(Frame::Data(b"served".to_vec()));
+            node.send(Frame::End);
+            let (mut service, _) = node.listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            if closes_its_side {
+                service.shutdown(Shutdown::Write).unwrap();
+            } else {
+                service.write_all(b"thanks").unwrap();
+            }
+            thread::sleep(Duration::from_millis(50));
+            let mut received = String::new();
+            service.read_to_string(&mut received).unwrap();
+            assert_eq!(received, "served");
+            drop(service);
+
+            // The place becomes free, and the node forgets the session.
+            let deadline = Instant::now() + MIN_STREAM_TIME * 5;
+            while !node.receiver.running_per_session.is_empty() {
+                assert!(Instant::now() < deadline, "the stream keeps its place");
+                thread::sleep(Duration::from_millis(10));
+                node.receiver.drop_silent_streams(Instant::now());
+            }
+        }
+    }
+
+    #[test]
+    fn demonstrates_a_stream_with_a_hole_does_not_look_complete() {
+        let mut node = TestNode::new();
+        // Far more than fits into the backlog and the kernel, while the service reads nothing.
+        for _ in 0..20_000 {
+            node.send(Frame::Data(vec![7; 1000]));
+        }
+        let (mut service, _) = node.listener.accept().unwrap();
+        service
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reader = thread::spawn(move || service.read_to_end(&mut Vec::new()));
+        // Now there is room again, but what was dropped is still missing.
+        thread::sleep(Duration::from_millis(500));
+        node.send(Frame::Data(b"the rest".to_vec()));
+        node.send(Frame::End);
+        // The service has to notice, too: it must not wait forever.
+        let ending = reader.join().unwrap().unwrap_err();
+        assert_eq!(ending.kind(), ErrorKind::ConnectionReset);
     }
 
     #[test]
