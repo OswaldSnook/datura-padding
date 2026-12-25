@@ -384,14 +384,131 @@ mod tests {
     use std::sync::mpsc::sync_channel;
     use x_wing::{Kem, XWingKem};
 
-    /// Keeps the cells instead of sending them.
+    const STALL: Duration = Duration::from_millis(50);
+
+    /// Keeps the cells and their departure times instead of sending them.
     #[derive(Default)]
-    struct Recorder(RefCell<Vec<Cell>>);
+    struct Recorder {
+        sent: RefCell<Vec<(Instant, Cell)>>,
+        /// Sending this cell takes long, and then fails.
+        trouble_at: Option<usize>,
+    }
 
     impl Wire for Recorder {
         fn send_cell(&self, cell: &Cell) -> Result<()> {
-            self.0.borrow_mut().push(*cell);
+            let index = self.sent.borrow().len();
+            self.sent.borrow_mut().push((Instant::now(), *cell));
+            if self.trouble_at == Some(index) {
+                thread::sleep(STALL);
+                return Err(ErrorKind::OutOfMemory.into());
+            }
             Ok(())
+        }
+    }
+
+    /// Runs one session for `events`, and returns the frames that each of its cells delivers.
+    fn frames_per_cell(stop: StopPolicy, events: &[AppEvent]) -> Vec<Vec<Frame>> {
+        let (secret_key, public_key) = XWingKem::generate_keypair();
+        let shape = Shape {
+            mean_interval: Duration::from_micros(100),
+            timing: Timing::Jittered,
+            stop,
+        };
+        let (queue_in, queue_out) = sync_channel(events.len());
+        for event in &events[1..] {
+            queue_in.send(event.clone()).unwrap();
+        }
+        // An endless session ends with its queue, any other one ends by itself.
+        let _open_queue = (stop != StopPolicy::AlwaysOn).then_some(queue_in);
+        let recorder = Recorder::default();
+        let first_event = Some(events[0].clone());
+        let report = run_session(&recorder, &public_key, &shape, first_event, &queue_out);
+
+        let mut opener = Opener::new(secret_key, shape.mean_interval);
+        let sent = recorder.sent.into_inner();
+        assert_eq!(report.total_cells, sent.len() as u64);
+        let frames: Vec<Vec<Frame>> = sent
+            .iter()
+            .map(
+                |(_, cell)| match opener.open(([127, 0, 0, 1], 1).into(), cell, Instant::now()) {
+                    Opened::Frames(_, frames) => frames,
+                    _ => Vec::new(),
+                },
+            )
+            .collect();
+        let is_data = |frame: &&Frame| matches!(frame, Frame::Data(_));
+        let data_cells = frames.iter().flatten().filter(is_data).count();
+        assert_eq!(report.data_cells, data_cells as u64);
+        frames
+    }
+
+    #[test]
+    fn demonstrates_cells_leave_on_schedule_even_after_a_stall() {
+        let (_, public_key) = XWingKem::generate_keypair();
+        let interval = Duration::from_millis(5);
+        let shape = Shape {
+            mean_interval: interval,
+            timing: Timing::Constant,
+            stop: StopPolicy::Fixed { cells: 40 },
+        };
+        let recorder = Recorder {
+            trouble_at: Some(20),
+            ..Recorder::default()
+        };
+        // Plenty of data, which must not speed anything up.
+        let first_event = Some(AppEvent::Data(vec![7; 100 * BODY_SIZE]));
+        let (_queue_in, queue_out) = sync_channel(1);
+        let report = run_session(&recorder, &public_key, &shape, first_event, &queue_out);
+        assert_eq!((report.total_cells, report.failed_sends), (40, 1));
+
+        let sent = recorder.sent.into_inner();
+        for (index, (departure, _)) in sent.iter().enumerate() {
+            let stall = if index > 20 { STALL } else { Duration::ZERO };
+            let earliest = interval * index as u32 + stall;
+            // Never early. How late a cell may be depends on the machine.
+            assert!(*departure - sent[0].0 >= earliest, "cell {index}");
+        }
+    }
+
+    #[test]
+    fn a_session_is_padded_after_its_last_stream_and_loses_nothing() {
+        let stream = |cells: usize| [AppEvent::Data(vec![7; cells * BODY_SIZE]), AppEvent::End];
+        let buckets = StopPolicy::Buckets { smallest: 16 };
+        // Hellos, data and the end take 3 + n + 1 cells.
+        for (events, stop, length) in [
+            (stream(12).to_vec(), buckets, 16),
+            (stream(13).to_vec(), buckets, 32),
+            // The second stream begins when the length for the first one is already chosen.
+            ([stream(1), stream(20)].concat(), buckets, 32),
+            (stream(5).to_vec(), StopPolicy::AlwaysOn, 9),
+        ] {
+            let frames = frames_per_cell(stop, &events);
+            assert_eq!(frames.len(), length);
+            let count = |wanted: &AppEvent| match wanted {
+                AppEvent::Data(bytes) => bytes.len() / BODY_SIZE,
+                _ => 1,
+            };
+            let expected: usize = events.iter().map(count).sum();
+            assert_eq!(frames.iter().flatten().count(), expected);
+        }
+    }
+
+    #[test]
+    fn random_ends_hide_where_the_data_begins_and_ends() {
+        let stop = StopPolicy::RandomEnds { max_cells: 50 };
+        let events = [AppEvent::Data(b"hi".to_vec()), AppEvent::End];
+        let (leading, trailing): (Vec<usize>, Vec<usize>) = (0..40)
+            .map(|_| {
+                let frames = frames_per_cell(stop, &events);
+                let first = frames.iter().position(|f| !f.is_empty()).unwrap();
+                let last = frames.iter().rposition(|f| !f.is_empty()).unwrap();
+                (first - FIRST_HELLOS as usize, frames.len() - 1 - last)
+            })
+            .unzip();
+        for decoys in [leading, trailing] {
+            assert!(decoys.iter().all(|count| *count <= 50));
+            // Chance fails this about once in 10^26 runs.
+            assert!(decoys.iter().any(|count| *count > 10));
         }
     }
 
@@ -411,7 +528,7 @@ mod tests {
 
         let mut opener = Opener::new(secret_key, shape.mean_interval);
         let mut delivered = Vec::new();
-        for cell in &recorder.0.borrow()[FIRST_HELLOS as usize - 1..] {
+        for (_, cell) in &recorder.sent.borrow()[FIRST_HELLOS as usize - 1..] {
             if let Opened::Frames(_, frames) =
                 opener.open(([127, 0, 0, 1], 1).into(), cell, Instant::now())
             {

@@ -234,6 +234,49 @@ mod tests {
     }
 
     #[test]
+    fn both_nodes_together_deliver_a_stream() {
+        let free_port = || {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let service = TcpListener::bind("127.0.0.1:0").unwrap();
+        let service_port = service.local_addr().unwrap().port();
+        let (udp_port, tcp_port) = (free_port(), free_port());
+        let path = env::temp_dir().join(format!("time-padding-test-{udp_port}"));
+        let descriptor = path.to_str().unwrap().to_owned();
+        // Both nodes run until the test program ends.
+        thread::spawn(move || run_receiver(udp_port, service_port, &descriptor, RateTier::Mbps3));
+
+        let retry_until = Instant::now() + Duration::from_secs(5);
+        let wait = || {
+            assert!(Instant::now() < retry_until, "a node did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let node = loop {
+            match fs::read(&path).and_then(|bytes| NodeDescriptor::from_bytes(&bytes)) {
+                Ok(node) => break node,
+                Err(_) => wait(),
+            }
+        };
+        fs::remove_file(&path).unwrap();
+        let stop = StopPolicy::Buckets { smallest: 64 };
+        thread::spawn(move || run_sender(tcp_port, udp_port, &node, Timing::Jittered, stop));
+        let mut application = loop {
+            match TcpStream::connect(("127.0.0.1", tcp_port)) {
+                Ok(stream) => break stream,
+                Err(_) => wait(),
+            }
+        };
+        let payload: Vec<u8> = (0..40_000).map(|i| (i / 7) as u8).collect();
+        application.write_all(&payload).unwrap();
+        drop(application);
+        let mut received = Vec::new();
+        let (mut stream, _) = service.accept().unwrap();
+        stream.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
+    }
+
+    #[test]
     fn a_quiet_connection_does_not_block_the_others() {
         let patience = Duration::from_millis(300);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -253,6 +296,8 @@ mod tests {
         };
         let data = |text: &str| AppEvent::Data(text.into());
 
+        // A connection that closes without sending anything needs no session.
+        drop(connect(""));
         // One program never says anything, the other stops halfway.
         let mut silent = connect("");
         let mut stopped = connect("half");

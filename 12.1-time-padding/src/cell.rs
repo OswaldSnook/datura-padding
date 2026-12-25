@@ -692,6 +692,50 @@ mod tests {
     }
 
     #[test]
+    fn demonstrates_every_session_has_its_own_keys() {
+        let (first, _) = connected_pair();
+        let second = Sealer::new(&first.recipient);
+        // Two sessions with the same keys would still work, so nothing else would notice.
+        assert_ne!(first.id, second.id);
+        assert_ne!(*first.key, *second.key);
+        let [first_mask, second_mask] = [first, second].map(|sealer| {
+            let mut cell = [0u8; CELL_SIZE];
+            sealer.cipher.mask_counter(&mut cell);
+            cell
+        });
+        assert_ne!(first_mask[..COUNTER_SIZE], second_mask[..COUNTER_SIZE]);
+    }
+
+    #[test]
+    fn no_counter_is_accepted_twice() {
+        use rand::Rng;
+        let mut rng = rand::rng();
+        for _ in 0..200 {
+            let mut window = ReplayWindow::default();
+            let mut accepted = std::collections::HashSet::new();
+            let mut highest = 0;
+            for _ in 0..500 {
+                // Mostly small steps, sometimes one that moves past the whole window.
+                let reach = [2, REORDER_WINDOW, 2 * REORDER_WINDOW][rng.random_range(0..3)];
+                let earliest = highest.max(2 * REORDER_WINDOW) - 2 * REORDER_WINDOW;
+                let counter = rng.random_range(earliest..=highest + reach);
+                let is_recent = counter + REORDER_WINDOW > highest;
+                let is_fresh = is_recent && !accepted.contains(&counter);
+                assert_eq!(
+                    window.is_fresh(counter),
+                    is_fresh,
+                    "{counter} after {highest}"
+                );
+                if is_fresh {
+                    window.accept(counter);
+                    accepted.insert(counter);
+                    highest = highest.max(counter);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hellos_from_another_time_are_rejected() {
         let (secret_key, public_key) = XWingKem::generate_keypair();
         let mut opener = Opener::new(secret_key, INTERVAL);
@@ -815,6 +859,12 @@ mod tests {
         opener.open(source(2), &first.hello(), later);
         let opened = opener.open(source(1), &second.seal(&Frame::Decoy), later);
         assert_ne!(opened, Opened::Rejected);
+
+        // Old addresses are forgotten. Otherwise they would slowly fill the memory.
+        opener.open(source(3), &first.hello(), later + SILENCE);
+        assert_eq!(opener.sources.len(), 2);
+        opener.cut_off_silent_sessions(later + SESSION_MEMORY * 2);
+        assert!(opener.sources.is_empty() && opener.sessions.is_empty());
     }
 
     /// Two streams, the first of which is interrupted for `silence` after its first cell.
@@ -918,6 +968,18 @@ mod tests {
         let _lost = sealer.seal(&Frame::End);
         cells.extend((0..=REORDER_WINDOW).map(|_| sealer.seal(&Frame::Decoy)));
         assert_eq!(deliver(&mut opener, &cells), [data("a"), Frame::Abort]);
+    }
+
+    #[test]
+    fn a_loss_after_a_reordering_is_noticed() {
+        let (mut sealer, mut opener) = connected_pair();
+        let stream = [data("a"), data("b"), data("lost"), Frame::End];
+        let mut cells: Vec<Cell> = stream.iter().map(|frame| sealer.seal(frame)).collect();
+        cells.extend((0..REORDER_WINDOW).map(|_| sealer.seal(&Frame::Decoy)));
+        cells.remove(2);
+        cells.swap(0, 1);
+        let expected = [data("a"), data("b"), Frame::Abort];
+        assert_eq!(deliver(&mut opener, &cells), expected);
     }
 
     #[test]
